@@ -73,6 +73,20 @@ afterEach(() => {
 })
 
 describe('room sync', () => {
+  it('can start with complete tracks while a guest upload is stalled', () => {
+    const a = endpoint('host')
+    const host = new Session(a.transport, true, 'Host')
+    host.profile('Host', [song('ready')])
+    a.receive({ ...hello, revision: 1, parts: 1 }, 'guest')
+    host.start()
+    expect(host.state.round?.totalRounds).toBe(1)
+    a.receive(
+      { type: 'songs', revision: 1, index: 0, tracks: [song('late')] },
+      'guest',
+    )
+    expect(host.state.players[1].trackCount).toBe(0)
+    host.close()
+  })
   it('parses a grouped code or pinned invite but not a truncated legacy invite', () => {
     const code = generateRoomCode()
     const host = 'f'.repeat(64)

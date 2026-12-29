@@ -183,7 +183,7 @@ export function LobbyView({
           </h3>
           <p className="hint">
             {!ready
-              ? 'Syncing songs…'
+              ? 'Songs still syncing won’t be included.'
               : !songCount
                 ? 'Add music to get started.'
                 : `${Math.min(songCount, settings.totalRounds)} rounds · ${settings.snippetDurationSec}s clips`}
@@ -191,7 +191,7 @@ export function LobbyView({
         </div>
         {session.hosting ? (
           <button
-            disabled={!songCount || !ready}
+            disabled={!songCount}
             className="btn yellow"
             onClick={() => session.start()}
           >

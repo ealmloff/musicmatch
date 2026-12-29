@@ -472,16 +472,14 @@ export class Session {
   }
 
   start() {
-    if (
-      !this.hosting ||
-      this.state.players.some((p) => p.connected && !p.ready)
-    )
-      return
+    if (!this.hosting || this.state.round) return
     this.rounds = buildMatchRounds(
       this.tracks(this.state.players),
       this.state.settings,
     )
     if (!this.rounds.length) return
+    // Freeze the last fully received mix. Pending uploads resume in the lobby.
+    this.uploads.clear()
     this.stats = {}
     this.misses = {}
     this.launch(0)
@@ -510,7 +508,7 @@ export class Session {
         ? this.state.players
         : this.state.players
             .filter((p) => p.connected)
-            .map((p) => ({ ...p, score: 0, streak: 0 })),
+            .map((p) => ({ ...p, ready: true, score: 0, streak: 0 })),
     })
     this.deadline = window.setTimeout(
       () => this.reveal(),
