@@ -66,9 +66,12 @@ async function online(
 
 function nickname() {
   const saved = localStorage.getItem('songclash_name')
-  return saved && saved !== 'Player'
-    ? saved
-    : `DJ ${Math.floor(Math.random() * 900) + 100}`
+  if (saved && saved !== 'Player') return saved
+  const generated =
+    sessionStorage.getItem('songclash_dj') ??
+    `DJ ${Math.floor(Math.random() * 900) + 100}`
+  sessionStorage.setItem('songclash_dj', generated)
+  return generated
 }
 
 export default function App() {
