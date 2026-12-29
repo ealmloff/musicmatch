@@ -12,6 +12,13 @@ import { normalizeTrackKey } from '../services/itunes'
 const colors = ['pink', 'blue', 'yellow', 'green']
 export const maxTracks = 120
 const batchSize = 6
+const deliveryGraceMs = 750
+
+function guestStart(startedAt: number, sentAt: number) {
+  // Use the host deadline, falling back to relative time for skewed clocks.
+  const delta = Date.now() - sentAt
+  return delta < 0 || delta > 3000 ? startedAt + delta : startedAt
+}
 type Upload = { revision: number; parts: number; chunks: Map<number, Track[]> }
 type Submission = Extract<P2PMessage, { type: 'answer' }>
 
@@ -340,7 +347,7 @@ export class Session {
         error: '',
         localStart:
           changed && round
-            ? Date.now() - (msg.sentAt - round.startedAt)
+            ? guestStart(round.startedAt, msg.sentAt)
             : this.view.localStart,
       })
       this.sync()
@@ -512,13 +519,20 @@ export class Session {
     })
     this.deadline = window.setTimeout(
       () => this.reveal(),
-      round.answerTimeSec * 1000,
+      round.answerTimeSec * 1000 +
+        (this.state.players.length > 1 ? deliveryGraceMs : 0),
     )
   }
 
   choose(choice: string) {
     const { round, reveal, answered } = this.state
-    if (!round || reveal || this.view.selected || answered.includes(this.id))
+    if (
+      !round ||
+      reveal ||
+      this.view.selected ||
+      answered.includes(this.id) ||
+      Date.now() >= this.view.localStart + round.answerTimeSec * 1000
+    )
       return
     const msg: Submission = {
       type: 'answer',
@@ -544,7 +558,11 @@ export class Session {
     )
       return
     const elapsedMs = Math.max(0, Date.now() - round.startedAt)
-    if (elapsedMs > round.answerTimeSec * 1000) return
+    if (
+      elapsedMs >
+      round.answerTimeSec * 1000 + (id === this.id ? 0 : deliveryGraceMs)
+    )
+      return
     this.answers[id] = { choiceId: msg.choice, elapsedMs }
     if (players.every((p) => !p.connected || this.answers[p.peerId]))
       this.reveal()
