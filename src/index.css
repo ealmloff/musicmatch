@@ -809,7 +809,12 @@ input[type='range'] {
     gap: 2px;
   }
   .audio label {
-    display: none;
+    flex-basis: 100%;
+    justify-content: center;
+  }
+  .audio input[type='range'] {
+    width: min(75%, 240px);
+    min-height: 28px;
   }
   .audio img {
     width: 65px;
