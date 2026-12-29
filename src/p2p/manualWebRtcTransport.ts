@@ -60,35 +60,57 @@ export interface ManualWebRtcController {
   acceptAnswer: (answerCode: string) => Promise<void>
 }
 
-export function createManualWebRtcController(): ManualWebRtcController {
-  const selfId = generateLocalPeerId()
+export function createManualWebRtcController(
+  selfId = generateLocalPeerId(),
+  expectedPeer?: string,
+): ManualWebRtcController {
   const peers = new Map<
     string,
     { pc: RTCPeerConnection; dc: RTCDataChannel | null }
   >()
   let pendingHostPc: RTCPeerConnection | null = null
   let pendingHostDc: RTCDataChannel | null = null
+  let destroyed = false
 
-  const messageHandlers = new Set<(msg: P2PMessage, fromPeerId: string) => void>()
+  function checkPeer(id: string) {
+    if (
+      destroyed ||
+      typeof id !== 'string' ||
+      !/^[a-f0-9]{16,64}$/.test(id) ||
+      id === selfId ||
+      peers.get(id)?.dc?.readyState === 'open' ||
+      (expectedPeer && id !== expectedPeer)
+    ) {
+      throw new Error('Invalid or expired pairing.')
+    }
+  }
+
+  const messageHandlers = new Set<
+    (msg: P2PMessage, fromPeerId: string) => void
+  >()
   const joinHandlers = new Set<(peerId: string) => void>()
   const leaveHandlers = new Set<(peerId: string) => void>()
   const errorHandlers = new Set<(message: string) => void>()
 
   function wireDataChannel(dc: RTCDataChannel, remotePeerId: string) {
     dc.onopen = () => {
+      if (peers.get(remotePeerId)?.dc !== dc) return
       for (const h of joinHandlers) h(remotePeerId)
     }
     dc.onclose = () => {
+      if (peers.get(remotePeerId)?.dc !== dc) return
       peers.delete(remotePeerId)
       for (const h of leaveHandlers) h(remotePeerId)
     }
     dc.onerror = () => {
+      if (peers.get(remotePeerId)?.dc !== dc) return
       for (const h of errorHandlers) {
         h(`WebRTC data channel error with peer ${remotePeerId.slice(0, 6)}`)
       }
     }
     dc.onmessage = (ev) => {
-      if (typeof ev.data !== 'string') return
+      if (peers.get(remotePeerId)?.dc !== dc || typeof ev.data !== 'string')
+        return
       try {
         const parsed = JSON.parse(ev.data) as P2PMessage
         for (const h of messageHandlers) h(parsed, remotePeerId)
@@ -99,6 +121,7 @@ export function createManualWebRtcController(): ManualWebRtcController {
   }
 
   async function createOffer(): Promise<string> {
+    pendingHostPc?.close()
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS })
     const dc = pc.createDataChannel('songclash', { ordered: true })
     pendingHostPc = pc
@@ -119,24 +142,31 @@ export function createManualWebRtcController(): ManualWebRtcController {
       throw new Error('No pending offer. Generate an Offer code first.')
     }
     const { peerId: remotePeerId, sdp } = decodeSignal(answerCode)
+    checkPeer(remotePeerId)
     const pc = pendingHostPc
     const dc = pendingHostDc
     pendingHostPc = null
     pendingHostDc = null
 
+    peers.get(remotePeerId)?.pc.close()
     peers.set(remotePeerId, { pc, dc })
     wireDataChannel(dc, remotePeerId)
     await pc.setRemoteDescription(sdp)
   }
 
-  async function acceptOfferAndCreateAnswer(offerCode: string): Promise<string> {
+  async function acceptOfferAndCreateAnswer(
+    offerCode: string,
+  ): Promise<string> {
     const { peerId: remotePeerId, sdp } = decodeSignal(offerCode)
+    checkPeer(remotePeerId)
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS })
+    peers.get(remotePeerId)?.pc.close()
     peers.set(remotePeerId, { pc, dc: null })
 
     pc.ondatachannel = (event) => {
       const entry = peers.get(remotePeerId)
-      if (entry) entry.dc = event.channel
+      if (entry?.pc !== pc || entry.dc) return event.channel.close()
+      entry.dc = event.channel
       wireDataChannel(event.channel, remotePeerId)
     }
 
@@ -145,7 +175,7 @@ export function createManualWebRtcController(): ManualWebRtcController {
     await pc.setLocalDescription(answer)
     await waitForIceGathering(pc)
 
-    if (!pc.localDescription) {
+    if (!pc.localDescription || peers.get(remotePeerId)?.pc !== pc) {
       throw new Error('Failed to generate WebRTC answer')
     }
     return encodeSignal({ peerId: selfId, sdp: pc.localDescription })
@@ -182,6 +212,10 @@ export function createManualWebRtcController(): ManualWebRtcController {
       return () => errorHandlers.delete(handler)
     },
     destroy() {
+      destroyed = true
+      messageHandlers.clear()
+      joinHandlers.clear()
+      leaveHandlers.clear()
       pendingHostPc?.close()
       pendingHostPc = null
       pendingHostDc = null

@@ -66,7 +66,6 @@ export function useSnippetPlayer(params: {
       let audio = audioRef.current
       if (!audio) {
         audio = new Audio()
-        audio.crossOrigin = 'anonymous'
         audio.preload = 'auto'
         audioRef.current = audio
       }
@@ -185,7 +184,10 @@ export function useSnippetPlayer(params: {
 
   // Auto-play whenever a new round starts
   useEffect(() => {
-    if (!url || !autoPlayKey) return
+    if (!url || !autoPlayKey) {
+      const timer=window.setTimeout(stop,0)
+      return ()=>window.clearTimeout(timer)
+    }
     const timer = window.setTimeout(() => {
       setProgress(0)
       startPlayback('snippet')
@@ -195,7 +197,7 @@ export function useSnippetPlayer(params: {
       clearLoop()
       audioRef.current?.pause()
     }
-  }, [url, autoPlayKey, startPlayback, clearLoop])
+  }, [url, autoPlayKey, startPlayback, clearLoop, stop])
 
   // Cleanup on unmount
   useEffect(() => {

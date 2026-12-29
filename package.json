@@ -11,14 +11,15 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@noble/secp256k1": "^3.3.0",
+    "@fontsource-variable/dm-sans": "^5.2.6",
+    "@fontsource/anton": "^5.2.6",
     "@tailwindcss/vite": "^4.3.5",
     "lucide-react": "^1.96.0",
+    "nostr-tools": "^2.23.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "tailwindcss": "^4.3.5",
-    "trystero": "^0.27.0"
+    "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

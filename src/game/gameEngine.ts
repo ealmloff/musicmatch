@@ -82,7 +82,7 @@ export function buildMatchRounds(
 
   return selected.map((track, roundIndex) => {
     const correctKey = normalizeTrackKey(track.title, track.artist)
-    const correctChoiceId = `opt-${roundIndex}-correct`
+    const correctChoiceId = crypto.randomUUID()
 
     const distractorCandidates = shuffle(
       playable.filter(
@@ -118,8 +118,8 @@ export function buildMatchRounds(
         title: track.title,
         artist: track.artist,
       },
-      ...distractors.map((d, idx) => ({
-        id: `opt-${roundIndex}-d${idx}`,
+      ...distractors.map((d) => ({
+        id: crypto.randomUUID(),
         title: d.title,
         artist: d.artist,
       })),
