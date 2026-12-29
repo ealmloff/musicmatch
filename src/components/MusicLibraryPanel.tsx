@@ -2,7 +2,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Copy,
+  ClipboardPaste,
   Disc3,
   Loader2,
   Music2,
@@ -10,28 +10,16 @@ import {
   Search,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react'
-import { useState } from 'react'
-import {
-  connectAndFetchAppleMusic,
-  getSavedAppleDevToken,
-  saveAppleDevToken,
-} from '../services/appleMusic'
+import { useRef, useState } from 'react'
 import {
   loadStarterPack,
   normalizeTrackKey,
   searchItunesTracks,
   STARTER_PACKS,
 } from '../services/itunes'
-import {
-  clearSpotifyAuth,
-  fetchSpotifyLikedSongs,
-  getSavedSpotifyClientId,
-  getSpotifyRedirectUri,
-  getStoredSpotifyToken,
-  saveSpotifyClientId,
-  startSpotifyAuth,
-} from '../services/spotify'
+import { importMusicFromInput } from '../services/linkImporter'
 import type { Track } from '../types'
 import { ProviderBadge } from './ProviderBadge'
 
@@ -49,17 +37,10 @@ export function MusicLibraryPanel({
   onAddTracks,
   onRemoveTrack,
   onClearTracks,
-  onSuggestedName,
-  activeRoomCode,
 }: MusicLibraryPanelProps) {
-  const [spotifyClientId, setSpotifyClientId] = useState(
-    getSavedSpotifyClientId,
-  )
-  const [appleDevToken, setAppleDevToken] = useState(getSavedAppleDevToken)
-  const [openConfig, setOpenConfig] = useState<'spotify' | 'apple' | null>(null)
-  const [copiedRedirect, setCopiedRedirect] = useState(false)
-
-  const [loadingProvider, setLoadingProvider] = useState<string | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [pasteInput, setPasteInput] = useState('')
+  const [loadingLabel, setLoadingLabel] = useState<string | null>(null)
   const [syncProgress, setSyncProgress] = useState<{
     done: number
     total: number
@@ -72,94 +53,72 @@ export function MusicLibraryPanel({
   const [searching, setSearching] = useState(false)
   const [showLibrary, setShowLibrary] = useState(false)
 
-  const spotifyCount = tracks.filter((t) => t.provider === 'spotify').length
-  const appleCount = tracks.filter((t) => t.provider === 'apple').length
   const existingKeys = new Set(
     tracks.map((t) => normalizeTrackKey(t.title, t.artist)),
   )
 
-  const handleSpotifyConnect = async () => {
+  const runImport = async (rawText: string) => {
+    const trimmed = rawText.trim()
+    if (!trimmed) return
     setStatusError(null)
     setStatusSuccess(null)
-    const existingToken = getStoredSpotifyToken()
-    if (existingToken) {
-      setLoadingProvider('spotify')
-      try {
-        const { displayName, tracks: fetched } = await fetchSpotifyLikedSongs(
-          existingToken,
-          50,
-          (done, total) => setSyncProgress({ done, total }),
-        )
-        if (displayName && onSuggestedName) onSuggestedName(displayName)
-        onAddTracks(fetched)
-        setStatusSuccess(`Synced ${fetched.length} playable songs from Spotify.`)
-      } catch (err) {
-        setStatusError(
-          err instanceof Error ? err.message : 'Failed to sync Spotify songs.',
-        )
-      } finally {
-        setLoadingProvider(null)
-        setSyncProgress(null)
-      }
-      return
-    }
-
-    if (!spotifyClientId.trim()) {
-      setOpenConfig('spotify')
-      setStatusError('Enter your Spotify Client ID below to connect via PKCE.')
-      return
-    }
-
+    setLoadingLabel('Importing...')
+    setSyncProgress(null)
     try {
-      saveSpotifyClientId(spotifyClientId)
-      await startSpotifyAuth(spotifyClientId, activeRoomCode)
+      const { tracks: imported, summary } = await importMusicFromInput(
+        trimmed,
+        (done, total) => setSyncProgress({ done, total }),
+      )
+      if (imported.length === 0) {
+        setStatusError(
+          'Found tracks, but none had playable 30s previews available.',
+        )
+      } else {
+        onAddTracks(imported)
+        setStatusSuccess(summary)
+        setPasteInput('')
+      }
     } catch (err) {
       setStatusError(
-        err instanceof Error ? err.message : 'Could not start Spotify OAuth.',
+        err instanceof Error ? err.message : 'Could not import songs.',
+      )
+    } finally {
+      setLoadingLabel(null)
+      setSyncProgress(null)
+    }
+  }
+
+  const handleImportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    await runImport(pasteInput)
+  }
+
+  const handlePasteFromClipboard = async () => {
+    setStatusError(null)
+    try {
+      const text = await navigator.clipboard.readText()
+      if (!text.trim()) {
+        setStatusError('Clipboard is empty.')
+        return
+      }
+      setPasteInput(text)
+      await runImport(text)
+    } catch {
+      setStatusError(
+        'Paste directly into the box below with Ctrl/Cmd+V (clipboard permission blocked).',
       )
     }
   }
 
-  const handleAppleConnect = async () => {
-    setStatusError(null)
-    setStatusSuccess(null)
-    if (!appleDevToken.trim()) {
-      setOpenConfig('apple')
-      setStatusError(
-        'Enter your Apple Music Developer Token (JWT) below to connect.',
-      )
-      return
-    }
-
-    setLoadingProvider('apple')
-    try {
-      saveAppleDevToken(appleDevToken)
-      const fetched = await connectAndFetchAppleMusic(
-        appleDevToken,
-        50,
-        (done, total) => setSyncProgress({ done, total }),
-      )
-      onAddTracks(fetched)
-      setStatusSuccess(
-        `Synced ${fetched.length} playable songs from Apple Music.`,
-      )
-      setOpenConfig(null)
-    } catch (err) {
-      setStatusError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to connect to Apple Music.',
-      )
-    } finally {
-      setLoadingProvider(null)
-      setSyncProgress(null)
-    }
+  const handleFileUpload = async (file: File) => {
+    const text = await file.text()
+    await runImport(text)
   }
 
   const handleLoadPack = async (packId: string) => {
     setStatusError(null)
     setStatusSuccess(null)
-    setLoadingProvider(`pack-${packId}`)
+    setLoadingLabel(`pack-${packId}`)
     try {
       const packTracks = await loadStarterPack(packId)
       onAddTracks(packTracks)
@@ -169,7 +128,7 @@ export function MusicLibraryPanel({
         err instanceof Error ? err.message : 'Could not load starter pack.',
       )
     } finally {
-      setLoadingProvider(null)
+      setLoadingLabel(null)
     }
   }
 
@@ -188,11 +147,7 @@ export function MusicLibraryPanel({
     }
   }
 
-  const copyRedirectUri = () => {
-    void navigator.clipboard.writeText(getSpotifyRedirectUri())
-    setCopiedRedirect(true)
-    window.setTimeout(() => setCopiedRedirect(false), 1800)
-  }
+  const isImporting = loadingLabel === 'Importing...'
 
   return (
     <div className="rounded-2xl border border-zinc-800/80 bg-zinc-900/70 p-5 backdrop-blur">
@@ -200,13 +155,24 @@ export function MusicLibraryPanel({
         <div>
           <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
             <Disc3 className="h-4 w-4 text-violet-400" />
-            Your Liked Songs Pool
+            Import from Spotify or Apple Music
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+              No API Key
+            </span>
           </h2>
           <p className="mt-0.5 text-xs text-zinc-400">
-            Connect Spotify or Apple Music (client-side, no server), or add songs
-            instantly via iTunes.
+            Paste any Spotify or Apple Music playlist/album link — or press{' '}
+            <kbd className="rounded border border-zinc-700 bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
+              Cmd/Ctrl+A
+            </kbd>{' '}
+            →{' '}
+            <kbd className="rounded border border-zinc-700 bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
+              C
+            </kbd>{' '}
+            on your Liked Songs and paste!
           </p>
         </div>
+
         <button
           type="button"
           onClick={() => setShowLibrary((v) => !v)}
@@ -222,195 +188,108 @@ export function MusicLibraryPanel({
         </button>
       </div>
 
-      {/* Primary Music API Integrations */}
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        {/* Spotify Card */}
-        <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/20 p-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-400 font-bold text-sm">
-                S
-              </div>
-              <div>
-                <div className="text-sm font-semibold text-zinc-100">
-                  Spotify
-                </div>
-                <div className="text-[11px] text-zinc-400">
-                  {spotifyCount > 0
-                    ? `${spotifyCount} liked songs synced`
-                    : 'OAuth 2.0 PKCE • Liked Songs'}
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                setOpenConfig(openConfig === 'spotify' ? null : 'spotify')
+      {/* Zero-Key Universal Spotify & Apple Music Importer */}
+      <form onSubmit={handleImportSubmit} className="mt-4 space-y-2.5">
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault()
+            const file = e.dataTransfer.files?.[0]
+            if (file) {
+              void handleFileUpload(file)
+              return
+            }
+            const droppedText = e.dataTransfer.getData('text/plain')
+            if (droppedText) {
+              setPasteInput(droppedText)
+              void runImport(droppedText)
+            }
+          }}
+        >
+          <textarea
+            rows={2}
+            value={pasteInput}
+            onChange={(e) => setPasteInput(e.target.value)}
+            onPaste={(e) => {
+              const pasted = e.clipboardData.getData('text/plain')
+              if (
+                pasted &&
+                (pasted.includes('open.spotify.com/') ||
+                  pasted.includes('music.apple.com/'))
+              ) {
+                e.preventDefault()
+                setPasteInput(pasted)
+                void runImport(pasted)
               }
-              className="text-xs text-zinc-400 underline-offset-2 hover:text-zinc-200 hover:underline"
-            >
-              {openConfig === 'spotify' ? 'Hide setup' : 'API Key'}
-            </button>
-          </div>
+            }}
+            placeholder="Paste a Spotify or Apple Music link, copied Liked Songs, or drop a CSV/XML playlist..."
+            className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950/90 px-3.5 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-500 focus:outline-none"
+          />
+        </div>
 
-          <div className="mt-3 flex gap-2">
-            <button
-              type="button"
-              disabled={loadingProvider !== null}
-              onClick={handleSpotifyConnect}
-              className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
-            >
-              {loadingProvider === 'spotify' ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  {syncProgress
-                    ? `Resolving ${syncProgress.done}/${syncProgress.total}`
-                    : 'Connecting...'}
-                </>
-              ) : getStoredSpotifyToken() ? (
-                'Sync Liked Songs'
-              ) : (
-                'Connect Spotify'
-              )}
-            </button>
-            {getStoredSpotifyToken() && (
-              <button
-                type="button"
-                onClick={() => {
-                  clearSpotifyAuth()
-                  setStatusSuccess('Disconnected Spotify session.')
-                }}
-                className="rounded-lg border border-zinc-700 px-2.5 py-2 text-xs text-zinc-400 hover:text-zinc-200"
-              >
-                Logout
-              </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="submit"
+            disabled={loadingLabel !== null || !pasteInput.trim()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-violet-600 px-4 py-2 text-xs font-bold text-white shadow transition hover:opacity-95 disabled:opacity-40"
+          >
+            {isImporting ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {syncProgress
+                  ? `Importing ${syncProgress.done}/${syncProgress.total}`
+                  : 'Importing...'}
+              </>
+            ) : (
+              'Import Songs'
             )}
-          </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={loadingLabel !== null}
+            onClick={handlePasteFromClipboard}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-40"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5 text-emerald-400" />
+            Paste &amp; Import
+          </button>
+
+          <button
+            type="button"
+            disabled={loadingLabel !== null}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700 disabled:opacity-40"
+          >
+            <Upload className="h-3.5 w-3.5 text-rose-400" />
+            CSV / XML / TXT
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv,.xml,.txt,.m3u,.m3u8"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              if (file) void handleFileUpload(file)
+              e.target.value = ''
+            }}
+          />
         </div>
+      </form>
 
-        {/* Apple Music Card */}
-        <div className="rounded-xl border border-rose-500/25 bg-rose-950/20 p-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-500/20 text-rose-400 font-bold text-sm">
-                A
-              </div>
-              <div>
-                <div className="text-sm font-semibold text-zinc-100">
-                  Apple Music
-                </div>
-                <div className="text-[11px] text-zinc-400">
-                  {appleCount > 0
-                    ? `${appleCount} library songs synced`
-                    : 'MusicKit JS v3 • Library Songs'}
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                setOpenConfig(openConfig === 'apple' ? null : 'apple')
-              }
-              className="text-xs text-zinc-400 underline-offset-2 hover:text-zinc-200 hover:underline"
-            >
-              {openConfig === 'apple' ? 'Hide setup' : 'Dev Token'}
-            </button>
-          </div>
-
-          <div className="mt-3">
-            <button
-              type="button"
-              disabled={loadingProvider !== null}
-              onClick={handleAppleConnect}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-rose-500 px-3 py-2 text-xs font-semibold text-white transition hover:bg-rose-400 disabled:opacity-50"
-            >
-              {loadingProvider === 'apple' ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  {syncProgress
-                    ? `Resolving ${syncProgress.done}/${syncProgress.total}`
-                    : 'Authorizing...'}
-                </>
-              ) : (
-                'Connect Apple Music'
-              )}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Expandable Spotify PKCE Setup */}
-      {openConfig === 'spotify' && (
-        <div className="mt-3 rounded-xl border border-emerald-500/30 bg-zinc-950/80 p-3.5 text-xs">
-          <div className="font-semibold text-emerald-300">
-            Spotify Client-Side PKCE Setup (No Server Required)
-          </div>
-          <p className="mt-1 text-zinc-400">
-            Create an app in the Spotify Developer Dashboard, add this Redirect
-            URI, and paste your Client ID:
-          </p>
-          <div className="mt-2 flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px] text-zinc-300">
-            <span className="truncate flex-1">{getSpotifyRedirectUri()}</span>
-            <button
-              type="button"
-              onClick={copyRedirectUri}
-              className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300"
-            >
-              <Copy className="h-3 w-3" />
-              {copiedRedirect ? 'Copied' : 'Copy'}
-            </button>
-          </div>
-          <div className="mt-2 flex gap-2">
-            <input
-              type="text"
-              value={spotifyClientId}
-              onChange={(e) => setSpotifyClientId(e.target.value)}
-              placeholder="Paste Spotify Client ID..."
-              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                saveSpotifyClientId(spotifyClientId)
-                setStatusSuccess('Saved Spotify Client ID.')
+      {/* Progress Bar */}
+      {isImporting && syncProgress && syncProgress.total > 0 && (
+        <div className="mt-3">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-violet-500 transition-all duration-150"
+              style={{
+                width: `${Math.round(
+                  (syncProgress.done / syncProgress.total) * 100,
+                )}%`,
               }}
-              className="rounded-lg bg-zinc-800 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-700"
-            >
-              Save
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Expandable Apple MusicKit Setup */}
-      {openConfig === 'apple' && (
-        <div className="mt-3 rounded-xl border border-rose-500/30 bg-zinc-950/80 p-3.5 text-xs">
-          <div className="font-semibold text-rose-300">
-            Apple MusicKit JS v3 Setup (No Server Required)
-          </div>
-          <p className="mt-1 text-zinc-400">
-            Paste a signed Apple Music Developer Token (ES256 JWT from your
-            Apple Developer MusicKit key). MusicKit authorizes your Apple Music
-            library directly in the browser.
-          </p>
-          <div className="mt-2 flex gap-2">
-            <input
-              type="password"
-              value={appleDevToken}
-              onChange={(e) => setAppleDevToken(e.target.value)}
-              placeholder="Paste Apple Music Developer Token (JWT)..."
-              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-rose-500 focus:outline-none"
             />
-            <button
-              type="button"
-              onClick={() => {
-                saveAppleDevToken(appleDevToken)
-                setStatusSuccess('Saved Apple Music Developer Token.')
-              }}
-              className="rounded-lg bg-zinc-800 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-700"
-            >
-              Save
-            </button>
           </div>
         </div>
       )}
@@ -428,20 +307,20 @@ export function MusicLibraryPanel({
         </div>
       )}
 
-      {/* Instant Quick Packs & iTunes Search */}
+      {/* Instant Quick Packs & Direct Search */}
       <div className="mt-4 border-t border-zinc-800/80 pt-4">
         <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
           <Sparkles className="h-3.5 w-3.5 text-violet-400" />
-          Instant Play Packs (Real 30s Apple/iTunes Previews — No Key Needed)
+          Quick Starter Packs &amp; Song Search
         </div>
         <div className="mt-2 flex flex-wrap gap-2">
           {STARTER_PACKS.map((pack) => {
-            const busy = loadingProvider === `pack-${pack.id}`
+            const busy = loadingLabel === `pack-${pack.id}`
             return (
               <button
                 key={pack.id}
                 type="button"
-                disabled={loadingProvider !== null}
+                disabled={loadingLabel !== null}
                 onClick={() => handleLoadPack(pack.id)}
                 title={pack.description}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-800/70 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-violet-500/50 hover:bg-violet-500/10 hover:text-white disabled:opacity-50"
@@ -457,7 +336,6 @@ export function MusicLibraryPanel({
           })}
         </div>
 
-        {/* Direct Song Search */}
         <form onSubmit={handleSearch} className="mt-3 flex gap-2">
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
@@ -465,7 +343,7 @@ export function MusicLibraryPanel({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search any song or artist to add to your liked pool..."
+              placeholder="Search any song or artist to add..."
               className="w-full rounded-lg border border-zinc-800 bg-zinc-950/80 py-2 pl-9 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-500 focus:outline-none"
             />
           </div>
@@ -474,7 +352,11 @@ export function MusicLibraryPanel({
             disabled={searching || !searchQuery.trim()}
             className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
           >
-            {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Search'}
+            {searching ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              'Search'
+            )}
           </button>
         </form>
 
@@ -546,8 +428,8 @@ export function MusicLibraryPanel({
           </div>
           {tracks.length === 0 ? (
             <p className="py-4 text-center text-xs text-zinc-500">
-              No songs yet. Connect Spotify/Apple Music or pick a starter pack
-              above.
+              No songs yet. Paste a Spotify/Apple Music link or pick a starter
+              pack above.
             </p>
           ) : (
             <div className="max-h-52 space-y-1 overflow-y-auto pr-1">

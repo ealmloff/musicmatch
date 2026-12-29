@@ -1061,8 +1061,9 @@ export default function App() {
                       <span className="font-mono font-bold text-violet-400">
                         01
                       </span>
-                      Connect Spotify (PKCE), Apple Music (MusicKit JS), or add
-                      songs with one click below.
+                      Paste any Spotify or Apple Music playlist link, copy-paste
+                      your Liked Songs, or pick a quick pack — no API keys
+                      needed.
                     </li>
                     <li className="flex gap-2.5">
                       <span className="font-mono font-bold text-violet-400">
