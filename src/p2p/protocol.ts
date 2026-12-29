@@ -17,6 +17,7 @@ export type P2PMessage =
       trackCount: number
       isHost: boolean
       ready: boolean
+      needsReply?: boolean
     }
   | {
       type: 'TRACK_POOL'
@@ -60,6 +61,11 @@ export type P2PMessage =
       type: 'RETURN_TO_LOBBY'
     }
 
+export interface RelayHealth {
+  open: number
+  total: number
+}
+
 export interface PeerTransport {
   readonly selfId: string
   readonly mode: 'auto' | 'manual'
@@ -68,6 +74,8 @@ export interface PeerTransport {
   onPeerJoin: (handler: (peerId: string) => void) => () => void
   onPeerLeave: (handler: (peerId: string) => void) => () => void
   onError: (handler: (message: string) => void) => () => void
+  getRelayHealth?: () => RelayHealth
+  ping?: (peerId: string) => Promise<number | null>
   destroy: () => void
 }
 

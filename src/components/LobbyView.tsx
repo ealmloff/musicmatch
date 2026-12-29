@@ -4,20 +4,28 @@ import {
   Crown,
   Link2,
   LogOut,
+  Pencil,
   Play,
+  QrCode,
   Radio,
   Settings2,
+  Share2,
   Users,
 } from 'lucide-react'
 import { useState } from 'react'
+import type { RelayHealth } from '../p2p/protocol'
 import type { GameSettings, PlayerInfo, Track, TransportMode } from '../types'
+import { InviteQrModal } from './InviteQrModal'
 import { MusicLibraryPanel } from './MusicLibraryPanel'
 import { ProviderBadge } from './ProviderBadge'
 
 interface LobbyViewProps {
   roomCode: string
   transportMode: TransportMode
+  relayHealth: RelayHealth | null
   selfId: string
+  displayName: string
+  onChangeDisplayName: (name: string) => void
   isHost: boolean
   players: PlayerInfo[]
   totalPoolCount: number
@@ -35,7 +43,10 @@ interface LobbyViewProps {
 export function LobbyView({
   roomCode,
   transportMode,
+  relayHealth,
   selfId,
+  displayName,
+  onChangeDisplayName,
   isHost,
   players,
   totalPoolCount,
@@ -51,8 +62,12 @@ export function LobbyView({
 }: LobbyViewProps) {
   const [copiedCode, setCopiedCode] = useState(false)
   const [copiedLink, setCopiedLink] = useState(false)
+  const [showQr, setShowQr] = useState(false)
+  const [editingName, setEditingName] = useState(false)
 
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}`
+  const canNativeShare =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function'
 
   const copyRoomCode = () => {
     void navigator.clipboard.writeText(roomCode)
@@ -66,18 +81,40 @@ export function LobbyView({
     window.setTimeout(() => setCopiedLink(false), 1800)
   }
 
+  const handleNativeShare = async () => {
+    if (!canNativeShare) return
+    try {
+      await navigator.share({
+        title: 'Join my SongClash P2P room',
+        text: `Guess each other's liked songs! Room: ${roomCode}`,
+        url: inviteUrl,
+      })
+    } catch {
+      // Dismissed
+    }
+  }
+
   const canStart = totalPoolCount >= 1
+  const relaysReady = relayHealth ? relayHealth.open > 0 : true
 
   return (
     <div className="mx-auto max-w-4xl space-y-5">
       {/* Room Header Banner */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800/80 bg-zinc-900/75 p-5 backdrop-blur">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                relaysReady
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+              }`}
+            >
               <Radio className="h-3 w-3 animate-pulse" />
               {transportMode === 'auto'
-                ? 'WebRTC P2P • Serverless Mesh'
+                ? relayHealth && relayHealth.open > 0
+                  ? `P2P Ready • ${relayHealth.open} ${relayHealth.open === 1 ? 'relay' : 'relays'}`
+                  : 'Connecting P2P relays...'
                 : 'Direct WebRTC • Zero Relay'}
             </span>
             <span className="text-xs text-zinc-400">
@@ -85,28 +122,18 @@ export function LobbyView({
               shared pool
             </span>
           </div>
-          <div className="mt-2 flex items-center gap-3">
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
             <span className="font-mono text-2xl font-bold tracking-[0.2em] text-white">
               {transportMode === 'auto' ? roomCode : 'DIRECT'}
             </span>
+
             {transportMode === 'auto' && (
               <>
                 <button
                   type="button"
-                  onClick={copyRoomCode}
-                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-                >
-                  {copiedCode ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  {copiedCode ? 'Copied' : 'Code'}
-                </button>
-                <button
-                  type="button"
                   onClick={copyInviteLink}
-                  className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-violet-500"
                 >
                   {copiedLink ? (
                     <Check className="h-3.5 w-3.5" />
@@ -115,8 +142,39 @@ export function LobbyView({
                   )}
                   {copiedLink ? 'Invite Link Copied!' : 'Copy Invite Link'}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowQr(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700"
+                >
+                  <QrCode className="h-3.5 w-3.5 text-violet-400" />
+                  QR
+                </button>
+                {canNativeShare && (
+                  <button
+                    type="button"
+                    onClick={handleNativeShare}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700"
+                  >
+                    <Share2 className="h-3.5 w-3.5" />
+                    Share
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={copyRoomCode}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition hover:text-zinc-200"
+                >
+                  {copiedCode ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedCode ? 'Copied' : 'Code'}
+                </button>
               </>
             )}
+
             {transportMode === 'manual' && onOpenManualPairing && (
               <button
                 type="button"
@@ -151,61 +209,94 @@ export function LobbyView({
             </h2>
             {players.length < 2 && (
               <span className="text-[11px] text-zinc-400">
-                Share the invite link to play P2P
+                Friends join automatically via link or QR
               </span>
             )}
           </div>
 
           <div className="mt-3 space-y-2.5">
-            {players.map((p) => (
-              <div
-                key={p.peerId}
-                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2.5"
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <div
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white shadow-inner"
-                    style={{ backgroundColor: p.avatarColor }}
-                  >
-                    {p.name.slice(0, 1).toUpperCase()}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-sm font-semibold text-zinc-100">
-                        {p.name}
-                      </span>
-                      {p.peerId === selfId && (
-                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
-                          YOU
-                        </span>
-                      )}
-                      {p.isHost && (
-                        <Crown className="h-3.5 w-3.5 text-amber-400" />
-                      )}
+            {players.map((p) => {
+              const isSelf = p.peerId === selfId
+              return (
+                <div
+                  key={p.peerId}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2.5"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white shadow-inner"
+                      style={{ backgroundColor: p.avatarColor }}
+                    >
+                      {p.name.slice(0, 1).toUpperCase()}
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      {p.providers.length > 0 ? (
-                        p.providers.map((prov) => (
-                          <ProviderBadge key={prov} provider={prov} compact />
-                        ))
-                      ) : (
-                        <span className="text-[11px] text-zinc-500">
-                          No songs added yet
-                        </span>
-                      )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        {isSelf && editingName ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault()
+                              setEditingName(false)
+                            }}
+                            className="flex items-center gap-1.5"
+                          >
+                            <input
+                              type="text"
+                              autoFocus
+                              maxLength={24}
+                              value={displayName}
+                              onChange={(e) =>
+                                onChangeDisplayName(e.target.value)
+                              }
+                              onBlur={() => setEditingName(false)}
+                              className="w-36 rounded-md border border-violet-500 bg-zinc-900 px-2 py-0.5 text-xs font-semibold text-white focus:outline-none"
+                            />
+                          </form>
+                        ) : (
+                          <>
+                            <span className="truncate text-sm font-semibold text-zinc-100">
+                              {p.name}
+                            </span>
+                            {isSelf && (
+                              <button
+                                type="button"
+                                onClick={() => setEditingName(true)}
+                                title="Edit your name"
+                                className="inline-flex items-center gap-1 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+                              >
+                                YOU
+                                <Pencil className="h-2.5 w-2.5" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                        {p.isHost && (
+                          <Crown className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                        )}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {p.providers.length > 0 ? (
+                          p.providers.map((prov) => (
+                            <ProviderBadge key={prov} provider={prov} compact />
+                          ))
+                        ) : (
+                          <span className="text-[11px] text-zinc-500">
+                            No songs added yet
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <div className="text-sm font-semibold text-zinc-200">
+                      {p.trackCount}
+                    </div>
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500">
+                      songs
                     </div>
                   </div>
                 </div>
-                <div className="shrink-0 text-right">
-                  <div className="text-sm font-semibold text-zinc-200">
-                    {p.trackCount}
-                  </div>
-                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                    songs
-                  </div>
-                </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         </div>
 
@@ -340,6 +431,14 @@ export function LobbyView({
         onClearTracks={onClearTracks}
         activeRoomCode={roomCode}
       />
+
+      {showQr && (
+        <InviteQrModal
+          roomCode={roomCode}
+          inviteUrl={inviteUrl}
+          onClose={() => setShowQr(false)}
+        />
+      )}
     </div>
   )
 }

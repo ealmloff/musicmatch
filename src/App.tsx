@@ -1,4 +1,6 @@
 import {
+  ChevronDown,
+  ChevronUp,
   Disc3,
   Globe,
   Link2,
@@ -29,6 +31,7 @@ import {
   generateRoomCode,
   type P2PMessage,
   type PeerTransport,
+  type RelayHealth,
 } from './p2p/protocol'
 import { createTrysteroTransport } from './p2p/trysteroTransport'
 import { normalizeTrackKey } from './services/itunes'
@@ -48,6 +51,7 @@ import type {
   TransportMode,
 } from './types'
 
+const STORAGE_TRACKS = 'songclash_saved_tracks_v1'
 const AVATAR_COLORS = [
   '#8b5cf6',
   '#10b981',
@@ -67,6 +71,27 @@ function getInitialRoomFromUrl(): string {
   return (params.get('room') ?? '').trim().toUpperCase().slice(0, 8)
 }
 
+function setRoomInUrl(code: string | null): void {
+  const url = new URL(window.location.href)
+  if (code) {
+    url.searchParams.set('room', code)
+  } else {
+    url.searchParams.delete('room')
+  }
+  window.history.replaceState({}, '', url.toString())
+}
+
+function loadSavedTracks(): Track[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_TRACKS)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as Track[]
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
 function uniqueProviders(tracks: Track[]): MusicProvider[] {
   return Array.from(new Set(tracks.map((t) => t.provider)))
 }
@@ -77,15 +102,17 @@ export default function App() {
     () => localStorage.getItem('songclash_name') ?? 'Player',
   )
   const [avatarColor] = useState(pickRandomColor)
-  const [localTracks, setLocalTracks] = useState<Track[]>([])
+  const [localTracks, setLocalTracks] = useState<Track[]>(loadSavedTracks)
 
   // Room & P2P state
   const [joinCodeInput, setJoinCodeInput] = useState(getInitialRoomFromUrl)
   const [roomCode, setRoomCode] = useState('')
   const [transportMode, setTransportMode] = useState<TransportMode>('auto')
+  const [relayHealth, setRelayHealth] = useState<RelayHealth | null>(null)
   const [selfId, setSelfId] = useState('')
   const [isHost, setIsHost] = useState(false)
   const [connecting, setConnecting] = useState(false)
+  const [showManualAdvanced, setShowManualAdvanced] = useState(false)
   const [p2pError, setP2pError] = useState<string | null>(null)
   const [oauthBanner, setOauthBanner] = useState<string | null>(null)
 
@@ -115,6 +142,7 @@ export default function App() {
 
   // Refs for fresh state inside WebRTC event callbacks
   const transportRef = useRef<PeerTransport | null>(null)
+  const autoJoinedRef = useRef(false)
   const isHostRef = useRef(isHost)
   const selfIdRef = useRef(selfId)
   const displayNameRef = useRef(displayName)
@@ -150,6 +178,14 @@ export default function App() {
   }, [displayName])
   useEffect(() => {
     localTracksRef.current = localTracks
+    try {
+      localStorage.setItem(
+        STORAGE_TRACKS,
+        JSON.stringify(localTracks.slice(0, 120)),
+      )
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [localTracks])
   useEffect(() => {
     remoteTracksRef.current = remoteTracksByPeer
@@ -163,6 +199,18 @@ export default function App() {
   useEffect(() => {
     activeRoundRef.current = activeRound
   }, [activeRound])
+
+  // Poll live Nostr relay health while in an auto P2P room
+  useEffect(() => {
+    if (screen === 'home' || transportMode !== 'auto') return
+    const update = () => {
+      const h = transportRef.current?.getRelayHealth?.() ?? null
+      setRelayHealth(h)
+    }
+    update()
+    const id = window.setInterval(update, 1500)
+    return () => window.clearInterval(id)
+  }, [screen, transportMode])
 
   const addLocalTracks = useCallback((incoming: Track[]) => {
     setLocalTracks((prev) => {
@@ -188,64 +236,9 @@ export default function App() {
     setLocalTracks([])
   }, [])
 
-  // Handle Spotify PKCE OAuth redirect callback on mount
-  useEffect(() => {
-    let cancelled = false
-    void (async () => {
-      const res = await handleSpotifyCallback()
-      if (cancelled) return
-      if (res.returnRoom) {
-        setJoinCodeInput(res.returnRoom)
-      }
-      if (res.error) {
-        setP2pError(res.error)
-        return
-      }
-      if (res.token) {
-        setOauthBanner('Spotify connected! Syncing your liked songs...')
-        try {
-          const { displayName: spName, tracks } = await fetchSpotifyLikedSongs(
-            res.token,
-            50,
-            (done, total) => {
-              if (!cancelled) {
-                setOauthBanner(
-                  `Resolving Spotify previews (${done}/${total})...`,
-                )
-              }
-            },
-          )
-          if (cancelled) return
-          if (spName && displayNameRef.current === 'Player') {
-            setDisplayName(spName)
-          }
-          addLocalTracks(tracks)
-          setOauthBanner(
-            `Synced ${tracks.length} playable songs from Spotify!`,
-          )
-          window.setTimeout(() => {
-            if (!cancelled) setOauthBanner(null)
-          }, 4000)
-        } catch (err) {
-          if (!cancelled) {
-            setOauthBanner(null)
-            setP2pError(
-              err instanceof Error
-                ? err.message
-                : 'Failed to load Spotify liked songs.',
-            )
-          }
-        }
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [addLocalTracks])
-
-  // Broadcast our profile + tracks to peers whenever localTracks or displayName changes
+  // Broadcast our profile + tracks to peers
   const sendSelfHelloAndTracks = useCallback(
-    (targetPeerId?: string) => {
+    (targetPeerId?: string, needsReply = false) => {
       const transport = transportRef.current
       if (!transport) return
 
@@ -265,6 +258,7 @@ export default function App() {
           trackCount: myTracks.length,
           isHost: isHostRef.current,
           ready: true,
+          needsReply,
         },
         targetPeerId,
       )
@@ -282,22 +276,62 @@ export default function App() {
     [avatarColor],
   )
 
-  useEffect(() => {
-    if (!selfId) return
-    setPlayers((prev) =>
-      prev.map((p) =>
-        p.peerId === selfId
-          ? {
-              ...p,
-              name: displayName || 'Player',
-              providers: uniqueProviders(localTracks),
-              trackCount: localTracks.length,
-            }
-          : p,
-      ),
-    )
-    sendSelfHelloAndTracks()
-  }, [localTracks, displayName, selfId, sendSelfHelloAndTracks])
+  const syncLocalProfileToRoom = useCallback(
+    (nextName: string, nextTracks: Track[]) => {
+      const id = selfIdRef.current
+      if (!id) return
+      setPlayers((prev) =>
+        prev.map((p) =>
+          p.peerId === id
+            ? {
+                ...p,
+                name: nextName || 'Player',
+                providers: uniqueProviders(nextTracks),
+                trackCount: nextTracks.length,
+              }
+            : p,
+        ),
+      )
+      sendSelfHelloAndTracks(undefined, false)
+    },
+    [sendSelfHelloAndTracks],
+  )
+
+  const handleDisplayNameChange = useCallback(
+    (nextName: string) => {
+      setDisplayName(nextName)
+      displayNameRef.current = nextName
+      syncLocalProfileToRoom(nextName, localTracksRef.current)
+    },
+    [syncLocalProfileToRoom],
+  )
+
+  const handleAddLocalTracks = useCallback(
+    (incoming: Track[]) => {
+      addLocalTracks(incoming)
+      window.setTimeout(() => {
+        syncLocalProfileToRoom(displayNameRef.current, localTracksRef.current)
+      }, 0)
+    },
+    [addLocalTracks, syncLocalProfileToRoom],
+  )
+
+  const handleRemoveLocalTrack = useCallback(
+    (trackId: string) => {
+      removeLocalTrack(trackId)
+      window.setTimeout(() => {
+        syncLocalProfileToRoom(displayNameRef.current, localTracksRef.current)
+      }, 0)
+    },
+    [removeLocalTrack, syncLocalProfileToRoom],
+  )
+
+  const handleClearLocalTracks = useCallback(() => {
+    clearLocalTracks()
+    window.setTimeout(() => {
+      syncLocalProfileToRoom(displayNameRef.current, localTracksRef.current)
+    }, 0)
+  }, [clearLocalTracks, syncLocalProfileToRoom])
 
   const clearRoundTimer = useCallback(() => {
     if (roundTimerRef.current !== null) {
@@ -329,7 +363,6 @@ export default function App() {
     scoresRef.current = nextScores
     streaksRef.current = nextStreaks
 
-    // Update match stats & hardest owner tracker
     const ownerKey = planned.track.ownerPeerId ?? 'shared'
     const ownerEntry = ownerMissesRef.current[ownerKey] ?? {
       name: planned.track.ownerName ?? 'Shared',
@@ -446,6 +479,37 @@ export default function App() {
     [clearRoundTimer, finalizeCurrentRound],
   )
 
+  // Deterministic host failover: if no host remains, lowest peerId becomes host
+  const ensureHostExists = useCallback(
+    (nextPlayers: PlayerInfo[]) => {
+      if (nextPlayers.length === 0) return nextPlayers
+      const hosts = nextPlayers.filter((p) => p.isHost)
+      if (hosts.length === 1) return nextPlayers
+
+      // Tie-break or elect lowest peerId as the single authoritative host
+      const sorted = [...nextPlayers].sort((a, b) =>
+        a.peerId.localeCompare(b.peerId),
+      )
+      const winnerId =
+        hosts.length > 1
+          ? [...hosts].sort((a, b) => a.peerId.localeCompare(b.peerId))[0]
+              .peerId
+          : sorted[0].peerId
+
+      const iAmNowHost = winnerId === selfIdRef.current
+      if (iAmNowHost !== isHostRef.current) {
+        isHostRef.current = iAmNowHost
+        setIsHost(iAmNowHost)
+      }
+
+      return nextPlayers.map((p) => ({
+        ...p,
+        isHost: p.peerId === winnerId,
+      }))
+    },
+    [],
+  )
+
   const handleIncomingMessage = useCallback(
     (msg: P2PMessage, fromPeerId: string) => {
       switch (msg.type) {
@@ -464,11 +528,22 @@ export default function App() {
               streak: streaksRef.current[msg.peerId] ?? 0,
               connected: true,
             }
-            if (exists) {
-              return prev.map((p) => (p.peerId === msg.peerId ? updated : p))
-            }
-            return [...prev, updated]
+            const next = exists
+              ? prev.map((p) => (p.peerId === msg.peerId ? updated : p))
+              : [...prev, updated]
+            return ensureHostExists(next)
           })
+
+          // Symmetric handshake reply so neither peer ever misses tracks or settings
+          if (msg.needsReply) {
+            sendSelfHelloAndTracks(fromPeerId, false)
+            if (isHostRef.current) {
+              transportRef.current?.send(
+                { type: 'SETTINGS_UPDATE', settings: settingsRef.current },
+                fromPeerId,
+              )
+            }
+          }
           break
         }
         case 'TRACK_POOL': {
@@ -539,7 +614,7 @@ export default function App() {
         }
       }
     },
-    [handleHostRecordAnswer],
+    [ensureHostExists, handleHostRecordAnswer, sendSelfHelloAndTracks],
   )
 
   const attachTransport = useCallback(
@@ -560,6 +635,10 @@ export default function App() {
       setTransportMode(mode)
       setRemoteTracksByPeer({})
 
+      if (mode === 'auto') {
+        setRoomInUrl(code)
+      }
+
       const selfPlayer: PlayerInfo = {
         peerId: transport.selfId,
         name: displayNameRef.current || 'Player',
@@ -576,7 +655,7 @@ export default function App() {
 
       transport.onMessage((msg, fromId) => handleIncomingMessage(msg, fromId))
       transport.onPeerJoin((peerId) => {
-        sendSelfHelloAndTracks(peerId)
+        sendSelfHelloAndTracks(peerId, true)
         if (isHostRef.current) {
           transport.send(
             { type: 'SETTINGS_UPDATE', settings: settingsRef.current },
@@ -585,7 +664,9 @@ export default function App() {
         }
       })
       transport.onPeerLeave((peerId) => {
-        setPlayers((prev) => prev.filter((p) => p.peerId !== peerId))
+        setPlayers((prev) =>
+          ensureHostExists(prev.filter((p) => p.peerId !== peerId)),
+        )
         setRemoteTracksByPeer((prev) => {
           const copy = { ...prev }
           delete copy[peerId]
@@ -598,45 +679,107 @@ export default function App() {
 
       setScreen('lobby')
     },
-    [avatarColor, handleIncomingMessage, sendSelfHelloAndTracks],
+    [avatarColor, ensureHostExists, handleIncomingMessage, sendSelfHelloAndTracks],
+  )
+
+  const joinAutoRoomByCode = useCallback(
+    async (rawCode: string, hostRole: boolean) => {
+      const code = rawCode.trim().toUpperCase()
+      if (!code) {
+        setP2pError('Enter a room code to join.')
+        return
+      }
+      setConnecting(true)
+      setP2pError(null)
+      try {
+        const transport = await createTrysteroTransport(code)
+        attachTransport(transport, code, hostRole, 'auto')
+      } catch (err) {
+        setP2pError(
+          err instanceof Error ? err.message : 'Could not connect to P2P room.',
+        )
+      } finally {
+        setConnecting(false)
+      }
+    },
+    [attachTransport],
   )
 
   const handleCreateAutoRoom = async () => {
-    setConnecting(true)
-    setP2pError(null)
-    try {
-      const code = generateRoomCode()
-      const transport = await createTrysteroTransport(code)
-      attachTransport(transport, code, true, 'auto')
-    } catch (err) {
-      setP2pError(
-        err instanceof Error ? err.message : 'Could not create P2P room.',
-      )
-    } finally {
-      setConnecting(false)
-    }
+    const code = generateRoomCode()
+    await joinAutoRoomByCode(code, true)
   }
 
   const handleJoinAutoRoom = async (e?: React.FormEvent) => {
     e?.preventDefault()
-    const code = joinCodeInput.trim().toUpperCase()
-    if (!code) {
-      setP2pError('Enter a 6-character room code to join.')
-      return
-    }
-    setConnecting(true)
-    setP2pError(null)
-    try {
-      const transport = await createTrysteroTransport(code)
-      attachTransport(transport, code, false, 'auto')
-    } catch (err) {
-      setP2pError(
-        err instanceof Error ? err.message : 'Could not join P2P room.',
-      )
-    } finally {
-      setConnecting(false)
-    }
+    await joinAutoRoomByCode(joinCodeInput, false)
   }
+
+  // Handle Spotify PKCE OAuth callback + seamless ?room= auto-join on mount
+  useEffect(() => {
+    if (autoJoinedRef.current) return
+    autoJoinedRef.current = true
+    let cancelled = false
+
+    void (async () => {
+      const urlRoom = getInitialRoomFromUrl()
+      const res = await handleSpotifyCallback()
+      if (cancelled) return
+
+      const targetRoom = res.returnRoom || urlRoom
+      if (targetRoom) {
+        setJoinCodeInput(targetRoom)
+        // Auto-join immediately so invite links and OAuth returns are zero-click
+        void joinAutoRoomByCode(targetRoom, false)
+      }
+
+      if (res.error) {
+        setP2pError(res.error)
+        return
+      }
+
+      if (res.token) {
+        setOauthBanner('Spotify connected! Syncing your liked songs...')
+        try {
+          const { displayName: spName, tracks } = await fetchSpotifyLikedSongs(
+            res.token,
+            50,
+            (done, total) => {
+              if (!cancelled) {
+                setOauthBanner(
+                  `Resolving Spotify previews (${done}/${total})...`,
+                )
+              }
+            },
+          )
+          if (cancelled) return
+          if (spName && displayNameRef.current === 'Player') {
+            handleDisplayNameChange(spName)
+          }
+          handleAddLocalTracks(tracks)
+          setOauthBanner(
+            `Synced ${tracks.length} playable songs from Spotify!`,
+          )
+          window.setTimeout(() => {
+            if (!cancelled) setOauthBanner(null)
+          }, 4000)
+        } catch (err) {
+          if (!cancelled) {
+            setOauthBanner(null)
+            setP2pError(
+              err instanceof Error
+                ? err.message
+                : 'Failed to load Spotify liked songs.',
+            )
+          }
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [handleAddLocalTracks, handleDisplayNameChange, joinAutoRoomByCode])
 
   const handleStartManualRoom = (role: 'host' | 'guest') => {
     setP2pError(null)
@@ -652,8 +795,10 @@ export default function App() {
     transportRef.current = null
     setManualController(null)
     setManualModalRole(null)
+    setRelayHealth(null)
     setSelfId('')
     setRoomCode('')
+    setRoomInUrl(null)
     setPlayers([])
     setRemoteTracksByPeer({})
     setActiveRound(null)
@@ -839,15 +984,13 @@ export default function App() {
                 Guess each other&apos;s liked songs from a short snippet
               </h2>
               <p className="mx-auto mt-2 max-w-xl text-sm text-zinc-400">
-                Sync your Spotify or Apple Music liked songs directly in your
-                browser, share a room link, and race head-to-head over WebRTC
-                P2P with zero servers.
+                Create a room, share the link or QR code, and friends auto-join
+                over direct WebRTC P2P — zero servers, zero signups.
               </p>
             </div>
 
-            {/* Step 1: Player Name + P2P Room Join/Create */}
+            {/* Step 1: Player Name + Instant P2P Room Join/Create */}
             <div className="grid gap-5 md:grid-cols-2">
-              {/* Create / Join Serverless P2P Room */}
               <div className="rounded-2xl border border-zinc-800/80 bg-zinc-900/75 p-5 backdrop-blur">
                 <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400">
                   Your Display Name
@@ -856,7 +999,7 @@ export default function App() {
                   type="text"
                   value={displayName}
                   maxLength={24}
-                  onChange={(e) => setDisplayName(e.target.value)}
+                  onChange={(e) => handleDisplayNameChange(e.target.value)}
                   placeholder="Enter your name..."
                   className="mt-1.5 w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3.5 py-2.5 text-sm font-medium text-white placeholder:text-zinc-500 focus:border-violet-500 focus:outline-none"
                 />
@@ -873,13 +1016,13 @@ export default function App() {
                     ) : (
                       <Users className="h-4 w-4" />
                     )}
-                    Create P2P Room
+                    {connecting ? 'Connecting P2P...' : 'Create P2P Room'}
                   </button>
 
                   <div className="relative flex items-center py-1">
                     <div className="flex-grow border-t border-zinc-800" />
                     <span className="mx-3 text-[11px] uppercase tracking-wider text-zinc-500">
-                      or join a friend
+                      or join by code
                     </span>
                     <div className="flex-grow border-t border-zinc-800" />
                   </div>
@@ -906,68 +1049,79 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Direct WebRTC Zero-Relay Mode + How It Works */}
+              {/* How It Works + Collapsible Advanced Direct WebRTC */}
               <div className="flex flex-col justify-between rounded-2xl border border-zinc-800/80 bg-zinc-900/75 p-5 backdrop-blur">
                 <div>
                   <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                     <Music className="h-4 w-4 text-violet-400" />
-                    How Serverless P2P Works
+                    How It Works
                   </h3>
-                  <ul className="mt-3 space-y-2 text-xs text-zinc-400">
-                    <li className="flex gap-2">
+                  <ul className="mt-3 space-y-2.5 text-xs text-zinc-400">
+                    <li className="flex gap-2.5">
                       <span className="font-mono font-bold text-violet-400">
                         01
                       </span>
-                      Connect Spotify (OAuth PKCE), Apple Music (MusicKit JS),
-                      or pick instant packs below.
+                      Connect Spotify (PKCE), Apple Music (MusicKit JS), or add
+                      songs with one click below.
                     </li>
-                    <li className="flex gap-2">
+                    <li className="flex gap-2.5">
                       <span className="font-mono font-bold text-violet-400">
                         02
                       </span>
-                      Share your 6-character room link. Peers connect directly
-                      over WebRTC DataChannels.
+                      Share your invite link or QR code — friends land straight
+                      in your P2P lobby automatically.
                     </li>
-                    <li className="flex gap-2">
+                    <li className="flex gap-2.5">
                       <span className="font-mono font-bold text-violet-400">
                         03
                       </span>
                       Listen to synced short snippets, pick from 4 multiple
-                      choice answers, and score speed + streak bonuses!
+                      choice answers, and climb the leaderboard!
                     </li>
                   </ul>
                 </div>
 
-                <div className="mt-5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                <div className="mt-5 border-t border-zinc-800/80 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowManualAdvanced((v) => !v)}
+                    className="flex w-full items-center justify-between text-xs font-medium text-zinc-400 hover:text-zinc-200"
+                  >
+                    <span className="flex items-center gap-1.5">
                       <Link2 className="h-3.5 w-3.5 text-emerald-400" />
-                      Zero-Relay Direct WebRTC
+                      Advanced: Zero-Relay Manual WebRTC Pairing
                     </span>
-                    <span className="text-[10px] text-zinc-500">
-                      Offer / Answer
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[11px] text-zinc-400">
-                    Pair directly by copy-pasting WebRTC SDP codes without even
-                    public signaling relays.
-                  </p>
-                  <div className="mt-2.5 grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleStartManualRoom('host')}
-                      className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-                    >
-                      Host Direct
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleStartManualRoom('guest')}
-                      className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-                    >
-                      Join Direct
-                    </button>
-                  </div>
+                    {showManualAdvanced ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  {showManualAdvanced && (
+                    <div className="mt-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                      <p className="text-[11px] text-zinc-400">
+                        Pair directly by copy-pasting WebRTC Offer/Answer codes
+                        with zero external signaling relays.
+                      </p>
+                      <div className="mt-2.5 grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleStartManualRoom('host')}
+                          className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                        >
+                          Host Direct
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStartManualRoom('guest')}
+                          className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                        >
+                          Join Direct
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -975,11 +1129,11 @@ export default function App() {
             {/* Step 2: Music Library Connections */}
             <MusicLibraryPanel
               tracks={localTracks}
-              onAddTracks={addLocalTracks}
-              onRemoveTrack={removeLocalTrack}
-              onClearTracks={clearLocalTracks}
+              onAddTracks={handleAddLocalTracks}
+              onRemoveTrack={handleRemoveLocalTrack}
+              onClearTracks={handleClearLocalTracks}
               onSuggestedName={(name) => {
-                if (displayName === 'Player') setDisplayName(name)
+                if (displayName === 'Player') handleDisplayNameChange(name)
               }}
               activeRoomCode={joinCodeInput || undefined}
             />
@@ -990,16 +1144,19 @@ export default function App() {
           <LobbyView
             roomCode={roomCode}
             transportMode={transportMode}
+            relayHealth={relayHealth}
             selfId={selfId}
+            displayName={displayName}
+            onChangeDisplayName={handleDisplayNameChange}
             isHost={isHost}
             players={players}
             totalPoolCount={combinedTrackPool.length}
             settings={settings}
             localTracks={localTracks}
             onUpdateSettings={handleUpdateSettings}
-            onAddTracks={addLocalTracks}
-            onRemoveTrack={removeLocalTrack}
-            onClearTracks={clearLocalTracks}
+            onAddTracks={handleAddLocalTracks}
+            onRemoveTrack={handleRemoveLocalTrack}
+            onClearTracks={handleClearLocalTracks}
             onStartGame={handleStartGame}
             onOpenManualPairing={
               transportMode === 'manual'
