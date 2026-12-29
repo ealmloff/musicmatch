@@ -11,6 +11,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@noble/secp256k1": "^3.3.0",
     "@tailwindcss/vite": "^4.3.5",
     "lucide-react": "^1.96.0",
     "qrcode": "^1.5.4",

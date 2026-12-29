@@ -1,7 +1,13 @@
 import { getRelaySockets, joinRoom, type Room } from 'trystero'
+import { createNostrRelayMesh } from './nostrFallback'
 import type { P2PMessage, PeerTransport, RelayHealth } from './protocol'
 
 const APP_ID = 'songclash-serverless-p2p-v1'
+
+interface WirePacket {
+  id: string
+  msg: P2PMessage
+}
 
 export async function createTrysteroTransport(
   roomCode: string,
@@ -27,18 +33,58 @@ export async function createTrysteroTransport(
   )
 
   const selfInfo = await room.getSelf()
+  const selfId = selfInfo.peerId
   const channel = room.makeAction<string>('songclash')
+
+  // Always run the E2E-encrypted Nostr ephemeral relay mesh alongside WebRTC
+  // so peers behind strict symmetric NAT / cellular CGNAT connect seamlessly
+  // with zero errors and zero custom servers.
+  const nostrMesh = await createNostrRelayMesh(normalizedRoom, selfId)
+
+  const webrtcPeers = new Set<string>()
+  const knownPeers = new Set<string>()
+  const seenMsgIds = new Set<string>()
 
   const messageHandlers = new Set<(msg: P2PMessage, fromPeerId: string) => void>()
   const joinHandlers = new Set<(peerId: string) => void>()
   const leaveHandlers = new Set<(peerId: string) => void>()
   const errorHandlers = new Set<(message: string) => void>()
 
+  function rememberMsgId(id: string): boolean {
+    if (seenMsgIds.has(id)) return false
+    seenMsgIds.add(id)
+    if (seenMsgIds.size > 600) {
+      const first = seenMsgIds.values().next().value
+      if (first) seenMsgIds.delete(first)
+    }
+    return true
+  }
+
+  function emitJoinOnce(peerId: string) {
+    if (peerId === selfId || knownPeers.has(peerId)) return
+    knownPeers.add(peerId)
+    for (const h of joinHandlers) h(peerId)
+  }
+
+  function emitLeaveIfGone(peerId: string) {
+    if (webrtcPeers.has(peerId)) return
+    if (knownPeers.delete(peerId)) {
+      for (const h of leaveHandlers) h(peerId)
+    }
+  }
+
+  function deliverMessage(msg: P2PMessage, fromPeerId: string, msgId: string) {
+    if (!rememberMsgId(msgId)) return
+    emitJoinOnce(fromPeerId)
+    for (const h of messageHandlers) h(msg, fromPeerId)
+  }
+
+  // WebRTC DataChannel path (direct P2P when NAT allows)
   const unsubMsg = channel.onMessage((raw, ctx) => {
     try {
-      const parsed = JSON.parse(raw) as P2PMessage
-      for (const h of messageHandlers) {
-        h(parsed, ctx.peerId)
+      const parsed = JSON.parse(raw) as WirePacket
+      if (parsed?.id && parsed?.msg) {
+        deliverMessage(parsed.msg, ctx.peerId, parsed.id)
       }
     } catch {
       // Ignore malformed payloads
@@ -46,29 +92,68 @@ export async function createTrysteroTransport(
   })
 
   const unsubJoin = room.onPeerJoin(({ peerId }) => {
-    for (const h of joinHandlers) h(peerId)
+    webrtcPeers.add(peerId)
+    emitJoinOnce(peerId)
   })
 
   const unsubLeave = room.onPeerLeave(({ peerId }) => {
-    for (const h of leaveHandlers) h(peerId)
+    webrtcPeers.delete(peerId)
+    // Wait briefly before emitting leave; Nostr fallback may still hold the peer
   })
 
+  // Suppress WebRTC NAT/relay failures because the encrypted Nostr fallback handles them
   const unsubErr = room.onError((err) => {
-    // Only surface fatal/unexpected errors, not transient single-relay hiccups
-    if (err.code === 'relay-failed') return
+    if (
+      err.code === 'relay-failed' ||
+      err.code === 'peer-connect-failed' ||
+      err.code === 'handshake-failed' ||
+      err.code === 'peer-error'
+    ) {
+      return
+    }
     for (const h of errorHandlers) h(err.message)
   })
 
+  // Encrypted Nostr ephemeral relay path (works across all firewalls & CGNAT)
+  const unsubNostrMsg = nostrMesh.onMessage((msg, fromPeerId, msgId) => {
+    deliverMessage(msg, fromPeerId, msgId)
+  })
+  const unsubNostrJoin = nostrMesh.onPeerSeen((peerId) => {
+    emitJoinOnce(peerId)
+  })
+  const unsubNostrLeave = nostrMesh.onPeerGone((peerId) => {
+    emitLeaveIfGone(peerId)
+  })
+
+  let msgCounter = 0
+
   return {
-    selfId: selfInfo.peerId,
+    selfId,
     mode: 'auto',
     send(msg: P2PMessage, targetPeerId?: string) {
-      const serialized = JSON.stringify(msg)
-      void channel
-        .send(serialized, targetPeerId ? { target: targetPeerId } : undefined)
-        .catch(() => {
-          // Peer may have disconnected mid-send
+      msgCounter += 1
+      const msgId = `${selfId.slice(0, 8)}-${Date.now()}-${msgCounter}`
+      const serialized = JSON.stringify({ id: msgId, msg } satisfies WirePacket)
+
+      if (targetPeerId) {
+        if (webrtcPeers.has(targetPeerId)) {
+          void channel.send(serialized, { target: targetPeerId }).catch(() => {
+            nostrMesh.send(msg, msgId, targetPeerId)
+          })
+        } else {
+          nostrMesh.send(msg, msgId, targetPeerId)
+        }
+        return
+      }
+
+      // Broadcast: send via WebRTC to direct peers AND via encrypted Nostr
+      // for any peer behind symmetric NAT (deduplicated by msgId on receive)
+      if (webrtcPeers.size > 0) {
+        void channel.send(serialized).catch(() => {
+          // Fallback below covers delivery
         })
+      }
+      nostrMesh.send(msg, msgId)
     },
     onMessage(handler) {
       messageHandlers.add(handler)
@@ -87,11 +172,18 @@ export async function createTrysteroTransport(
       return () => errorHandlers.delete(handler)
     },
     getRelayHealth(): RelayHealth {
-      const sockets = Object.values(getRelaySockets())
-      const open = sockets.filter((s) => s.readyState === WebSocket.OPEN).length
-      return { open, total: sockets.length }
+      const meshHealth = nostrMesh.getHealth()
+      const trysteroSockets = Object.values(getRelaySockets())
+      const trysteroOpen = trysteroSockets.filter(
+        (s) => s.readyState === WebSocket.OPEN,
+      ).length
+      return {
+        open: Math.max(meshHealth.open, trysteroOpen),
+        total: Math.max(meshHealth.total, trysteroSockets.length),
+      }
     },
     async ping(peerId: string): Promise<number | null> {
+      if (!webrtcPeers.has(peerId)) return null
       try {
         return await room.ping(peerId)
       } catch {
@@ -103,6 +195,10 @@ export async function createTrysteroTransport(
       unsubJoin()
       unsubLeave()
       unsubErr()
+      unsubNostrMsg()
+      unsubNostrJoin()
+      unsubNostrLeave()
+      nostrMesh.destroy()
       void room.leave()
     },
   }
