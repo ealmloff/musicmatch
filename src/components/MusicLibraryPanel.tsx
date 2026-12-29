@@ -39,13 +39,18 @@ export function MusicLibraryPanel({
   const input = useRef<HTMLInputElement>(null)
   const active = useRef(true)
   const existing = new Set(tracks.map(key))
+  const unshared = recent.filter((track) => !existing.has(key(track)))
 
   function update(next: Track[]) {
     if (!active.current) return
     share(next)
-    setRecent(next)
+    const library = new Map(saved().map((track) => [key(track), track]))
+    for (const track of tracks) library.delete(key(track))
+    for (const track of next) library.set(key(track), track)
+    const songs = Array.from(library.values()).slice(-maxTracks)
+    setRecent(songs)
     try {
-      localStorage.setItem(storage, JSON.stringify(next))
+      localStorage.setItem(storage, JSON.stringify(songs))
     } catch {
       /* Storage is optional. */
     }
@@ -214,56 +219,60 @@ export function MusicLibraryPanel({
           </button>
         </form>
       )}
-      {tab === 'My songs' &&
-        (!tracks.length ? (
-          recent.length ? (
+      {tab === 'My songs' && (
+        <>
+          {!!unshared.length && (
             <button
               className="btn small pink"
-              disabled={!!busy}
-              onClick={() => add(recent)}
+              disabled={!!busy || tracks.length >= maxTracks}
+              onClick={() => add(unshared)}
             >
-              Add {recent.length} saved songs
+              Add {Math.min(unshared.length, maxTracks - tracks.length)} saved
+              songs
             </button>
-          ) : (
-            <p>No songs added yet.</p>
-          )
-        ) : (
-          <button className="link" disabled={!!busy} onClick={() => update([])}>
-            <Trash2 /> Clear my songs
-          </button>
-        ))}
+          )}
+          {!!tracks.length && (
+            <button
+              className="link"
+              disabled={!!busy}
+              onClick={() => update([])}
+            >
+              <Trash2 /> Delete songs in my mix
+            </button>
+          )}
+          {!tracks.length && !unshared.length && <p>No songs added yet.</p>}
+        </>
+      )}
       {(tab === 'Search' || tab === 'My songs') && (
         <div className="tracklist">
-          {(tab === 'Search' ? results : tracks.length ? tracks : recent).map(
-            (t) => (
-              <div className="person" key={key(t)}>
-                {t.artworkUrl && <img alt="" src={t.artworkUrl} />}
-                <div>
-                  <strong>{t.title}</strong>
-                  <small>{t.artist}</small>
-                </div>
-                {tab === 'My songs' && tracks.length ? (
-                  <button
-                    aria-label={`Remove ${t.title}`}
-                    disabled={!!busy}
-                    onClick={() =>
-                      update(tracks.filter((track) => key(track) !== key(t)))
-                    }
-                  >
-                    <X />
-                  </button>
-                ) : (
-                  <button
-                    aria-label={`Add ${t.title}`}
-                    disabled={!!busy || existing.has(key(t))}
-                    onClick={() => add([t])}
-                  >
-                    {existing.has(key(t)) ? <Check /> : <Plus />}
-                  </button>
-                )}
+          {(tab === 'Search' ? results : [...tracks, ...unshared]).map((t) => (
+            <div className="person" key={key(t)}>
+              {t.artworkUrl && <img alt="" src={t.artworkUrl} />}
+              <div>
+                <strong>{t.title}</strong>
+                <small>{t.artist}</small>
               </div>
-            ),
-          )}
+              {tab === 'My songs' && existing.has(key(t)) ? (
+                <button
+                  aria-label={`Remove ${t.title}`}
+                  disabled={!!busy}
+                  onClick={() =>
+                    update(tracks.filter((track) => key(track) !== key(t)))
+                  }
+                >
+                  <X />
+                </button>
+              ) : (
+                <button
+                  aria-label={`Add ${t.title}`}
+                  disabled={!!busy || existing.has(key(t))}
+                  onClick={() => add([t])}
+                >
+                  {existing.has(key(t)) ? <Check /> : <Plus />}
+                </button>
+              )}
+            </div>
+          ))}
         </div>
       )}
       {(busy || syncing || message) && (
