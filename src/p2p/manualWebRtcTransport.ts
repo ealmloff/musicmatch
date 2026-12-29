@@ -60,16 +60,34 @@ export interface ManualWebRtcController {
   acceptAnswer: (answerCode: string) => Promise<void>
 }
 
-export function createManualWebRtcController(): ManualWebRtcController {
-  const selfId = generateLocalPeerId()
+export function createManualWebRtcController(
+  selfId = generateLocalPeerId(),
+  expectedPeer?: string,
+): ManualWebRtcController {
   const peers = new Map<
     string,
     { pc: RTCPeerConnection; dc: RTCDataChannel | null }
   >()
   let pendingHostPc: RTCPeerConnection | null = null
   let pendingHostDc: RTCDataChannel | null = null
+  let destroyed = false
 
-  const messageHandlers = new Set<(msg: P2PMessage, fromPeerId: string) => void>()
+  function checkPeer(id: string) {
+    if (
+      destroyed ||
+      typeof id !== 'string' ||
+      !/^[a-f0-9]{16,64}$/.test(id) ||
+      id === selfId ||
+      peers.has(id) ||
+      (expectedPeer && id !== expectedPeer)
+    ) {
+      throw new Error('Invalid or expired pairing.')
+    }
+  }
+
+  const messageHandlers = new Set<
+    (msg: P2PMessage, fromPeerId: string) => void
+  >()
   const joinHandlers = new Set<(peerId: string) => void>()
   const leaveHandlers = new Set<(peerId: string) => void>()
   const errorHandlers = new Set<(message: string) => void>()
@@ -99,6 +117,7 @@ export function createManualWebRtcController(): ManualWebRtcController {
   }
 
   async function createOffer(): Promise<string> {
+    pendingHostPc?.close()
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS })
     const dc = pc.createDataChannel('songclash', { ordered: true })
     pendingHostPc = pc
@@ -119,6 +138,7 @@ export function createManualWebRtcController(): ManualWebRtcController {
       throw new Error('No pending offer. Generate an Offer code first.')
     }
     const { peerId: remotePeerId, sdp } = decodeSignal(answerCode)
+    checkPeer(remotePeerId)
     const pc = pendingHostPc
     const dc = pendingHostDc
     pendingHostPc = null
@@ -129,8 +149,11 @@ export function createManualWebRtcController(): ManualWebRtcController {
     await pc.setRemoteDescription(sdp)
   }
 
-  async function acceptOfferAndCreateAnswer(offerCode: string): Promise<string> {
+  async function acceptOfferAndCreateAnswer(
+    offerCode: string,
+  ): Promise<string> {
     const { peerId: remotePeerId, sdp } = decodeSignal(offerCode)
+    checkPeer(remotePeerId)
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS })
     peers.set(remotePeerId, { pc, dc: null })
 
@@ -182,6 +205,10 @@ export function createManualWebRtcController(): ManualWebRtcController {
       return () => errorHandlers.delete(handler)
     },
     destroy() {
+      destroyed = true
+      messageHandlers.clear()
+      joinHandlers.clear()
+      leaveHandlers.clear()
       pendingHostPc?.close()
       pendingHostPc = null
       pendingHostDc = null
