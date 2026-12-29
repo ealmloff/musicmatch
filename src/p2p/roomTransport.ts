@@ -175,14 +175,6 @@ export async function createRoomTransport(
         )
           disconnect(from)
         deliver(packet, from)
-        if (
-          hosting &&
-          packet.type === 'sync' &&
-          lastSeen.has(from) &&
-          lastSeen.size <= 12 &&
-          (!link || (!link.direct && Date.now() - link.created > 30000))
-        )
-          signal(from, crypto.randomUUID())
     }
   }
 
@@ -273,6 +265,13 @@ export async function createRoomTransport(
           }
         }
         relay(msg, id)
+        // Only admitted peers receive state or a pong. Never negotiate on a raw join request.
+        if (
+          hosting &&
+          (msg.type === 'state' || msg.type === 'pong') &&
+          (!link || Date.now() - link.created > 30000)
+        )
+          signal(id, crypto.randomUUID())
       }
     },
     destroy() {
